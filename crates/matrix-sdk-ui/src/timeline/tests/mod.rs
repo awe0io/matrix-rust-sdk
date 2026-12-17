@@ -297,9 +297,20 @@ struct TestRoomDataProvider {
 
     /// Events redacted with that room data providier.
     pub redacted: Arc<RwLock<Vec<OwnedEventId>>>,
+
+    /// Whether this test room should behave as encrypted.
+    is_encrypted: bool,
+
+    /// Encrypted reaction removals sent with this room data provider.
+    pub sent_reaction_removals: Arc<RwLock<Vec<(OwnedEventId, String)>>>,
 }
 
 impl TestRoomDataProvider {
+    fn with_encrypted(mut self, is_encrypted: bool) -> Self {
+        self.is_encrypted = is_encrypted;
+        self
+    }
+
     fn with_initial_user_receipts(mut self, initial_user_receipts: ReadReceiptMap) -> Self {
         self.initial_user_receipts = initial_user_receipts;
         self
@@ -425,6 +436,21 @@ impl RoomDataProvider for TestRoomDataProvider {
     ) -> Result<(), super::Error> {
         self.redacted.write().await.push(event_id.to_owned());
         Ok(())
+    }
+
+    async fn is_encrypted(&self) -> bool {
+        self.is_encrypted
+    }
+
+    async fn send_reaction_remove<'a>(
+        &'a self,
+        target_event_id: &'a EventId,
+        key: &'a str,
+    ) -> Result<OwnedEventId, super::Error> {
+        let mut removals = self.sent_reaction_removals.write().await;
+        let idx = removals.len();
+        removals.push((target_event_id.to_owned(), key.to_owned()));
+        Ok(OwnedEventId::try_from(format!("$reaction_remove_{idx}")).unwrap())
     }
 
     fn room_info(&self) -> Subscriber<RoomInfo> {

@@ -685,31 +685,61 @@ impl<P: RoomDataProvider> TimelineController<P> {
         // Release the lock before running the request.
         drop(state);
 
-        trace!("sending redact for a previous reaction");
-        if let Err(err) = self.room_data_provider.redact(&event_id, None, None).await {
-            if let Some(reaction_info) = reaction_info {
-                debug!("sending redact failed, adding the reaction back to the list");
+        let remove_result = if self.room_data_provider.is_encrypted().await {
+            trace!("sending encrypted reaction removal for a previous reaction");
+            self.room_data_provider
+                .send_reaction_remove(&annotated_event_id, key)
+                .await
+                .map(Some)
+        } else {
+            trace!("sending redact for a previous reaction");
+            self.room_data_provider.redact(&event_id, None, None).await.map(|()| None)
+        };
 
+        match remove_result {
+            Ok(Some(remove_event_id)) => {
+                // Record the removal aggregation immediately so a rapid
+                // remove -> add cycle before the remote sync echo arrives
+                // still resolves deterministically.
                 let mut state = self.state.write().await;
-                if let Some((item_pos, item)) = rfind_event_by_id(&state.items, &annotated_event_id)
-                {
-                    // Re-add the reaction to the mapping.
-                    let mut reactions = item.reactions().clone();
-                    reactions
-                        .entry(key.to_owned())
-                        .or_default()
-                        .insert(user_id.to_owned(), reaction_info);
-                    let new_item = item.with_reactions(reactions);
-                    state.items.replace(item_pos, new_item);
-                } else {
-                    warn!(
-                        "couldn't find item to re-add reaction anymore; \
-                         maybe it's been redacted?"
-                    );
-                }
+                let target = TimelineEventItemId::EventId(annotated_event_id);
+                let aggregation = Aggregation::new(
+                    TimelineEventItemId::EventId(remove_event_id),
+                    AggregationKind::ReactionRemove {
+                        key: key.to_owned(),
+                        sender: user_id.to_owned(),
+                        timestamp: MilliSecondsSinceUnixEpoch::now(),
+                    },
+                );
+                state.meta.aggregations.add(target, aggregation);
             }
+            Ok(None) => {}
+            Err(err) => {
+                if let Some(reaction_info) = reaction_info {
+                    debug!("sending reaction removal failed, adding the reaction back to the list");
 
-            return Err(err);
+                    let mut state = self.state.write().await;
+                    if let Some((item_pos, item)) =
+                        rfind_event_by_id(&state.items, &annotated_event_id)
+                    {
+                        // Re-add the reaction to the mapping.
+                        let mut reactions = item.reactions().clone();
+                        reactions
+                            .entry(key.to_owned())
+                            .or_default()
+                            .insert(user_id.to_owned(), reaction_info);
+                        let new_item = item.with_reactions(reactions);
+                        state.items.replace(item_pos, new_item);
+                    } else {
+                        warn!(
+                            "couldn't find item to re-add reaction anymore; \
+                             maybe it's been redacted?"
+                        );
+                    }
+                }
+
+                return Err(err);
+            }
         }
 
         Ok(false)

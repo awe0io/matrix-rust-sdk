@@ -1,0 +1,21 @@
+name: Beam Encrypted Reactions Tests
+
+on:
+  push:
+    branches: ["beam-*"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test crypto encrypted reactions
+        run: cargo test -p matrix-sdk-crypto test_encrypt_reaction_hides_relates_to_and_decrypts_intact
+      - name: Test timeline reactions
+        run: cargo test -p matrix-sdk-ui --lib timeline::tests::reactions
+      - name: Check matrix-sdk-ffi compiles
+        run: cargo check -p matrix-sdk-ffi

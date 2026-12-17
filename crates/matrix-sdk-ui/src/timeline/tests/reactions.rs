@@ -559,3 +559,94 @@ async fn test_toggle_reaction_again_after_removing_a_sent_one() {
 
     assert_pending!(stream);
 }
+
+#[async_test]
+async fn test_encrypted_reaction_remove_and_back_pagination_order() {
+    use matrix_sdk::deserialized_responses::TimelineEvent;
+    use ruma::{MilliSecondsSinceUnixEpoch, serde::Raw, uint};
+    use serde_json::json;
+
+    let provider = TestRoomDataProvider::default().with_encrypted(true);
+    let timeline = TestTimelineBuilder::new()
+        .provider(provider.clone())
+        .room_encrypted(true)
+        .build()
+        .await;
+    let mut stream = timeline.subscribe_events().await;
+    let f = &timeline.factory;
+
+    let msg_id = owned_event_id!("$msg1");
+    timeline.handle_live_event(f.text_msg("hello").sender(User::Bob).event_id(&msg_id)).await;
+    let item = assert_next_matches!(stream, VectorDiff::PushBack { value } => value);
+    let item_id = item.identifier();
+
+    // Remote reaction arrives at ts = 1000.
+    timeline
+        .handle_live_event(
+            f.reaction(&msg_id, "👍")
+                .sender(User::Alice)
+                .event_id(event_id!("$react1"))
+                .server_ts(1000),
+        )
+        .await;
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    assert!(item.reactions().get("👍").is_some_and(|m| m.contains_key(&User::Alice)));
+
+    // Toggling in an encrypted room sends io.awe0.beam.reaction.remove, NOT redact.
+    timeline.toggle_reaction_local(&item_id, "👍").await.unwrap();
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    assert!(item.reactions().is_empty());
+    assert!(provider.redacted.read().await.is_empty());
+    assert_eq!(
+        *provider.sent_reaction_removals.read().await,
+        vec![(msg_id.clone(), "👍".to_owned())]
+    );
+
+    // Reverse order (back-pagination): removal at ts = 2000 arrives BEFORE
+    // an older reaction at ts = 1500 for Bob; Bob's reaction must stay absent
+    // and no ghost bubble may be added.
+    let raw_remove = Raw::from_json_string(
+        json!({
+            "type": "io.awe0.beam.reaction.remove",
+            "event_id": "$bob_remove",
+            "sender": User::Bob.to_string(),
+            "origin_server_ts": 2000u64,
+            "content": {
+                "event_id": msg_id.as_str(),
+                "key": "❤️"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    timeline.handle_live_event(TimelineEvent::from_plaintext(raw_remove)).await;
+
+    timeline
+        .handle_live_event(
+            f.reaction(&msg_id, "❤️")
+                .sender(User::Bob)
+                .event_id(event_id!("$bob_react_old"))
+                .server_ts(1500),
+        )
+        .await;
+    assert_pending!(stream);
+
+    // Newer reaction from Bob at ts = 2500 wins over the ts = 2000 removal.
+    timeline
+        .handle_live_event(
+            f.reaction(&msg_id, "❤️")
+                .sender(User::Bob)
+                .event_id(event_id!("$bob_react_new"))
+                .server_ts(2500),
+        )
+        .await;
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    let bob_info = item.reactions().get("❤️").unwrap().get(&User::Bob).unwrap();
+    assert_eq!(bob_info.timestamp, MilliSecondsSinceUnixEpoch(uint!(2500)));
+
+    // Only the original message exists in the timeline (zero ghost bubbles).
+    let event_items: Vec<_> =
+        timeline.controller.items().await.into_iter().filter_map(|i| i.as_event().cloned()).collect();
+    assert_eq!(event_items.len(), 1);
+    assert_pending!(stream);
+}

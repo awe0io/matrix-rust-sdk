@@ -126,6 +126,17 @@ pub(crate) enum AggregationKind {
         timestamp: MilliSecondsSinceUnixEpoch,
     },
 
+    /// Encrypted removal of a previously sent reaction
+    /// (`io.awe0.beam.reaction.remove`).
+    ReactionRemove {
+        /// The reaction "key" being removed.
+        key: String,
+        /// Sender who removed their reaction.
+        sender: OwnedUserId,
+        /// Timestamp at which the removal has been sent.
+        timestamp: MilliSecondsSinceUnixEpoch,
+    },
+
     /// An event has been redacted.
     ///
     /// Our own pending redactions are applied reversibly, sent or remote ones
@@ -324,25 +335,13 @@ impl Aggregation {
                 Err(err) => ApplyAggregationResult::Error(err),
             },
 
-            AggregationKind::Reaction { key, sender, timestamp } => {
-                let previous_reaction =
-                    event.reactions().get(key).and_then(|by_user| by_user.get(sender));
-
-                // Same reaction, same origin: already applied.
-                let is_same = previous_reaction.is_some_and(|prev| {
-                    prev.timestamp == *timestamp
-                        && same_send_state_kind(prev.send_state.as_ref(), self.send_state.as_ref())
-                });
-
-                if is_same {
-                    ApplyAggregationResult::LeftItemIntact
-                } else {
-                    event.to_mut().reactions_mut().entry(key.clone()).or_default().insert(
-                        sender.clone(),
-                        ReactionInfo { timestamp: *timestamp, send_state: self.send_state.clone() },
-                    );
-
-                    ApplyAggregationResult::UpdatedItem
+            AggregationKind::Reaction { key, sender, .. }
+            | AggregationKind::ReactionRemove { key, sender, .. } => {
+                // Let the caller resolve reactions deterministically across
+                // live sync and back-pagination order.
+                ApplyAggregationResult::Reaction {
+                    key: key.clone(),
+                    sender: sender.clone(),
                 }
             }
 
@@ -425,28 +424,11 @@ impl Aggregation {
                 }
             }
 
-            AggregationKind::Reaction { key, sender, .. } => {
-                // We only need to remove the previous reaction if it was there.
-                //
-                // Search for it.
-
-                let had_entry =
-                    event.reactions().get(key).and_then(|by_user| by_user.get(sender)).is_some();
-
-                if had_entry {
-                    let reactions = event.to_mut().reactions_mut();
-                    let by_user = reactions.get_mut(key);
-                    if let Some(by_user) = by_user {
-                        by_user.swap_remove(sender);
-                        // If this was the last reaction, remove the entire map
-                        // for this key.
-                        if by_user.is_empty() {
-                            reactions.swap_remove(key);
-                        }
-                    }
-                    ApplyAggregationResult::UpdatedItem
-                } else {
-                    ApplyAggregationResult::LeftItemIntact
+            AggregationKind::Reaction { key, sender, .. }
+            | AggregationKind::ReactionRemove { key, sender, .. } => {
+                ApplyAggregationResult::Reaction {
+                    key: key.clone(),
+                    sender: sender.clone(),
                 }
             }
 
@@ -512,6 +494,7 @@ impl Aggregation {
 
             AggregationKind::PollResponse { .. }
             | AggregationKind::PollEnd { .. }
+            | AggregationKind::ReactionRemove { .. }
             | AggregationKind::BeaconUpdate { .. }
             | AggregationKind::BeaconStop { .. }
             | AggregationKind::CallDeclined { .. } => false,
@@ -653,18 +636,10 @@ impl Aggregations {
 
         // Find and remove the aggregation in the other mapping.
         let aggregation = if let Some(aggregations) = self.related_events.get_mut(found) {
-            let removed =
-                aggregations.iter().position(|agg| agg.own_id == *aggregation_id).map(|idx| {
-                    let removed = aggregations.remove(idx);
-                    // The same reaction from the same sender applied after this
-                    // one replaced it on the item.
-                    let hidden = matches!(
-                        &removed.kind,
-                        AggregationKind::Reaction { key, sender, .. }
-                            if latest_reaction(&aggregations[idx..], key, sender).is_some()
-                    );
-                    (removed, hidden)
-                });
+            let removed = aggregations
+                .iter()
+                .position(|agg| agg.own_id == *aggregation_id)
+                .map(|idx| aggregations.remove(idx));
 
             // If this was the last aggregation, remove the entry in the
             // `related_events` mapping.
@@ -677,17 +652,13 @@ impl Aggregations {
             None
         };
 
-        let Some((aggregation, hidden)) = aggregation else {
+        let Some(aggregation) = aggregation else {
             warn!(
                 "incorrect internal state: {aggregation_id:?} was present in the inverted map, \
                  not in related-to map."
             );
             return Ok(false);
         };
-
-        if hidden {
-            return Ok(true);
-        }
 
         if let Some((item_pos, item)) = rfind_event_by_item_id(items, found) {
             let mut cowed = Cow::Borrowed(&*item);
@@ -718,6 +689,16 @@ impl Aggregations {
                 ApplyAggregationResult::LeftItemIntact => {}
                 ApplyAggregationResult::Error(err) => {
                     warn!("error when unapplying aggregation: {err}");
+                }
+                ApplyAggregationResult::Reaction { key, sender } => {
+                    let remaining =
+                        self.related_events.get(found).map(Vec::as_slice).unwrap_or(&[]);
+                    if resolve_reaction(remaining, &key, &sender, &mut cowed) {
+                        items.replace(
+                            item_pos,
+                            TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned()),
+                        );
+                    }
                 }
                 ApplyAggregationResult::Edit => {
                     // This edit has been removed; try to find another that
@@ -800,15 +781,25 @@ impl Aggregations {
         };
 
         let mut has_edits = false;
+        let mut reaction_pairs: Vec<(String, OwnedUserId)> = Vec::new();
 
         for a in aggregations {
             match a.apply(event, rules) {
                 ApplyAggregationResult::Edit => {
                     has_edits = true;
                 }
+                ApplyAggregationResult::Reaction { key, sender } => {
+                    if !reaction_pairs.iter().any(|(k, s)| k == &key && s == &sender) {
+                        reaction_pairs.push((key, sender));
+                    }
+                }
                 ApplyAggregationResult::UpdatedItem | ApplyAggregationResult::LeftItemIntact => {}
                 ApplyAggregationResult::Error(err) => return Err(err),
             }
+        }
+
+        for (key, sender) in reaction_pairs {
+            resolve_reaction(aggregations, &key, &sender, event);
         }
 
         if has_edits {
@@ -998,14 +989,85 @@ impl Aggregations {
 
 /// The latest reaction with the given key sent by `sender` among
 /// `aggregations`, i.e. the one shown on the item: the last one applied wins.
+fn reaction_order_key(agg: &Aggregation) -> (bool, MilliSecondsSinceUnixEpoch, &str) {
+    let ts = match &agg.kind {
+        AggregationKind::Reaction { timestamp, .. }
+        | AggregationKind::ReactionRemove { timestamp, .. } => *timestamp,
+        _ => MilliSecondsSinceUnixEpoch(ruma::UInt::MIN),
+    };
+    let id = match &agg.own_id {
+        TimelineEventItemId::EventId(id) => id.as_str(),
+        TimelineEventItemId::TransactionId(txn) => txn.as_str(),
+    };
+    (agg.is_local(), ts, id)
+}
+
+/// Find the winning reaction or removal aggregation for `(key, sender)` using
+/// deterministic ordering `(is_local_echo, timestamp, event_or_txn_id)` so live
+/// sync and back-pagination always converge to the same state.
+fn winning_reaction_event<'a>(
+    aggregations: &'a [Aggregation],
+    key: &str,
+    sender: &UserId,
+) -> Option<&'a Aggregation> {
+    aggregations
+        .iter()
+        .filter(|agg| match &agg.kind {
+            AggregationKind::Reaction { key: k, sender: s, .. }
+            | AggregationKind::ReactionRemove { key: k, sender: s, .. } => {
+                k == key && s == sender
+            }
+            _ => false,
+        })
+        .max_by(|a, b| reaction_order_key(a).cmp(&reaction_order_key(b)))
+}
+
 fn latest_reaction<'a>(
     aggregations: &'a [Aggregation],
     key: &str,
     sender: &UserId,
 ) -> Option<&'a Aggregation> {
-    aggregations.iter().rev().find(|agg| {
-        matches!(&agg.kind, AggregationKind::Reaction { key: k, sender: s, .. } if k == key && s == sender)
-    })
+    let winner = winning_reaction_event(aggregations, key, sender)?;
+    matches!(winner.kind, AggregationKind::Reaction { .. }).then_some(winner)
+}
+
+/// Apply the winning reaction state for `(key, sender)` onto `event`.
+/// Returns `true` if `event`'s reactions map changed.
+fn resolve_reaction(
+    aggregations: &[Aggregation],
+    key: &str,
+    sender: &UserId,
+    event: &mut Cow<'_, EventTimelineItem>,
+) -> bool {
+    let previous_reaction = event.reactions().get(key).and_then(|by_user| by_user.get(sender));
+
+    if let Some(winner) = latest_reaction(aggregations, key, sender)
+        && let AggregationKind::Reaction { timestamp, .. } = winner.kind
+    {
+        let is_same = previous_reaction.is_some_and(|prev| {
+            prev.timestamp == timestamp
+                && same_send_state_kind(prev.send_state.as_ref(), winner.send_state.as_ref())
+        });
+        if is_same {
+            return false;
+        }
+        event.to_mut().reactions_mut().entry(key.to_owned()).or_default().insert(
+            sender.to_owned(),
+            ReactionInfo { timestamp, send_state: winner.send_state.clone() },
+        );
+        true
+    } else if previous_reaction.is_some() {
+        let reactions = event.to_mut().reactions_mut();
+        if let Some(by_user) = reactions.get_mut(key) {
+            by_user.swap_remove(sender);
+            if by_user.is_empty() {
+                reactions.swap_remove(key);
+            }
+        }
+        true
+    } else {
+        false
+    }
 }
 
 /// Look at all the edits of a given event, and apply the most recent one, if
@@ -1263,6 +1325,17 @@ pub(crate) fn find_item_and_apply_aggregation(
             items.replace(idx, new_item);
             Some(new_event_item)
         }
+        ApplyAggregationResult::Reaction { key, sender } => {
+            let related = aggregations.related_events.get(target).map(Vec::as_slice).unwrap_or(&[]);
+            if resolve_reaction(related, &key, &sender, &mut cowed) {
+                let new_event_item = cowed.into_owned();
+                let new_item =
+                    TimelineItem::new(new_event_item.clone(), event_item.internal_id.to_owned());
+                items.replace(idx, new_item);
+                return Some(new_event_item);
+            }
+            None
+        }
         ApplyAggregationResult::Edit => {
             if let Some(aggregations) = aggregations.related_events.get(target)
                 && resolve_edits(aggregations, items, &mut cowed)
@@ -1290,6 +1363,10 @@ pub(crate) fn find_item_and_apply_aggregation(
 enum ApplyAggregationResult {
     /// The passed `Cow<EventTimelineItem>` has been cloned and updated.
     UpdatedItem,
+
+    /// A reaction add or removal must be resolved deterministically against all
+    /// reaction aggregations for `(key, sender)`.
+    Reaction { key: String, sender: OwnedUserId },
 
     /// An edit must be included in the edit set and resolved later, using the
     /// relative position of the edits.

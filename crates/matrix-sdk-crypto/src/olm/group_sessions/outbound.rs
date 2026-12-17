@@ -589,9 +589,17 @@ impl OutboundGroupSession {
 
         let payload = Payload { event_type, content, room_id: &self.room_id };
 
-        let relates_to = content
-            .get_field::<serde_json::Value>("m.relates_to")
-            .expect("serde_json::Value deserialization with valid JSON input never fails");
+        // Beam: keep `m.reaction`'s `m.relates_to` (event_id, rel_type, key)
+        // strictly inside the ciphertext so the server sees neither the emoji
+        // nor the target event. `InboundGroupSession::decrypt` preserves the
+        // inner `m.relates_to` when the outer one is absent.
+        let relates_to = if event_type == "m.reaction" {
+            None
+        } else {
+            content
+                .get_field::<serde_json::Value>("m.relates_to")
+                .expect("serde_json::Value deserialization with valid JSON input never fails")
+        };
 
         self.encrypt_inner(&payload, relates_to).await
     }
@@ -1152,6 +1160,57 @@ mod tests {
             // Then it is considered expired: we enforce a maximum of 10K
             // messages before rotation.
             assert!(session.expired());
+        }
+
+        #[async_test]
+        async fn test_encrypt_reaction_hides_relates_to_and_decrypts_intact() {
+            use ruma::{
+                event_id,
+                events::{reaction::ReactionEventContent, relation::Annotation},
+            };
+
+            let account =
+                Account::with_device_id(user_id!("@alice:example.org"), device_id!("DEVICEID"))
+                    .static_data;
+            let room_id = room_id!("!test_room:example.org");
+            let (outbound, inbound) = account
+                .create_group_session_pair(
+                    room_id,
+                    EncryptionSettings::default(),
+                    SenderData::unknown(),
+                )
+                .await
+                .unwrap();
+
+            let target_id = event_id!("$target_event");
+            let reaction =
+                ReactionEventContent::new(Annotation::new(target_id.to_owned(), "👍".to_owned()));
+            let raw_content = Raw::new(&reaction).unwrap().cast();
+
+            let encrypted = outbound.encrypt("m.reaction", &raw_content).await;
+            let outer_json: serde_json::Value =
+                serde_json::from_str(encrypted.content.json().get()).unwrap();
+            assert!(
+                outer_json.get("m.relates_to").is_none(),
+                "m.reaction must not leak m.relates_to outside ciphertext: {outer_json}"
+            );
+
+            let event_json = serde_json::json!({
+                "sender": "@alice:example.org",
+                "event_id": "$enc_reaction",
+                "origin_server_ts": 0u64,
+                "room_id": room_id,
+                "type": "m.room.encrypted",
+                "content": encrypted.content,
+            });
+            let encrypted_event: crate::types::events::room::encrypted::EncryptedEvent =
+                serde_json::from_value(event_json).unwrap();
+            let (decrypted, _) = inbound.decrypt(&encrypted_event).await.unwrap();
+            let decrypted_json = serde_json::Value::Object(decrypted);
+            assert_eq!(decrypted_json["type"], "m.reaction");
+            assert_eq!(decrypted_json["content"]["m.relates_to"]["rel_type"], "m.annotation");
+            assert_eq!(decrypted_json["content"]["m.relates_to"]["event_id"], "$target_event");
+            assert_eq!(decrypted_json["content"]["m.relates_to"]["key"], "👍");
         }
 
         async fn create_session(settings: EncryptionSettings) -> OutboundGroupSession {

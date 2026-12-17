@@ -136,12 +136,20 @@ pub(super) struct TimelineEventContext {
     pub(super) should_add_new_items: bool,
 }
 
+/// Beam custom encrypted event type used to remove a reaction without
+/// redacting an `m.room.encrypted` event (which would leave a ghost "message
+/// deleted" bubble when re-synced).
+pub(crate) const ENCRYPTED_REACTION_REMOVE_TYPE: &str = "io.awe0.beam.reaction.remove";
+
 /// Which kind of aggregation (i.e. modification of a related event) are we
 /// going to handle?
 #[derive(Clone, Debug)]
 pub(super) enum HandleAggregationKind {
     /// Adding a reaction to the related event.
     Reaction { key: String },
+
+    /// Removing a previously added reaction via an encrypted removal event.
+    ReactionRemove { key: String },
 
     /// Redacting (removing) the related event.
     Redaction {
@@ -180,6 +188,7 @@ impl HandleAggregationKind {
     pub fn debug_string(&self) -> &'static str {
         match self {
             HandleAggregationKind::Reaction { .. } => "a reaction",
+            HandleAggregationKind::ReactionRemove { .. } => "a reaction removal",
             HandleAggregationKind::Redaction { .. } => "a redaction",
             HandleAggregationKind::Edit { .. } => "an edit",
             HandleAggregationKind::PollResponse { .. } => "a poll response",
@@ -311,6 +320,22 @@ impl TimelineAction {
                 }
 
                 Some(content) => {
+                    if ev.event_type().to_string() == ENCRYPTED_REACTION_REMOVE_TYPE {
+                        #[derive(serde::Deserialize)]
+                        struct ReactionRemoveContent {
+                            event_id: OwnedEventId,
+                            key: String,
+                        }
+                        if let Ok(Some(remove)) =
+                            raw_event.get_field::<ReactionRemoveContent>("content")
+                        {
+                            return vec![Self::HandleAggregation {
+                                related_event: remove.event_id,
+                                kind: HandleAggregationKind::ReactionRemove { key: remove.key },
+                            }];
+                        }
+                        return vec![];
+                    }
                     vec![Self::from_content(content, in_reply_to, thread_root, thread_summary)]
                 }
 
@@ -691,6 +716,9 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
             HandleAggregationKind::Reaction { key } => {
                 self.handle_reaction(related_event, key);
             }
+            HandleAggregationKind::ReactionRemove { key } => {
+                self.handle_reaction_remove(related_event, key);
+            }
             HandleAggregationKind::Redaction { reason } => {
                 self.handle_redaction(related_event, reason);
             }
@@ -783,6 +811,27 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         let target = TimelineEventItemId::EventId(relates_to);
 
         let aggregation = self.new_aggregation(AggregationKind::Reaction {
+            key: reaction_key,
+            sender: self.ctx.sender.clone(),
+            timestamp: self.ctx.timestamp,
+        });
+
+        self.meta.aggregations.add(target.clone(), aggregation.clone());
+        find_item_and_apply_aggregation(
+            &self.meta.aggregations,
+            self.items,
+            &target,
+            aggregation,
+            &self.meta.room_version_rules,
+        );
+    }
+
+    /// Apply an encrypted reaction removal (`io.awe0.beam.reaction.remove`).
+    #[instrument(skip(self))]
+    fn handle_reaction_remove(&mut self, relates_to: OwnedEventId, reaction_key: String) {
+        let target = TimelineEventItemId::EventId(relates_to);
+
+        let aggregation = self.new_aggregation(AggregationKind::ReactionRemove {
             key: reaction_key,
             sender: self.ctx.sender.clone(),
             timestamp: self.ctx.timestamp,

@@ -145,6 +145,18 @@ pub(super) trait RoomDataProvider:
         transaction_id: Option<OwnedTransactionId>,
     ) -> impl Future<Output = Result<(), super::Error>> + SendOutsideWasm + 'a;
 
+    /// Whether this room currently encrypts outgoing events.
+    fn is_encrypted(&self) -> impl Future<Output = bool> + SendOutsideWasm + '_;
+
+    /// Send an encrypted reaction-removal event instead of a plaintext
+    /// redaction (Beam: avoids ghost "message deleted" bubbles for redacted
+    /// `m.room.encrypted` reactions).
+    fn send_reaction_remove<'a>(
+        &'a self,
+        target_event_id: &'a EventId,
+        key: &'a str,
+    ) -> impl Future<Output = Result<OwnedEventId, super::Error>> + SendOutsideWasm + 'a;
+
     fn room_info(&self) -> Subscriber<RoomInfo>;
 
     /// Loads an event from the cache or network.
@@ -260,6 +272,26 @@ impl RoomDataProvider for Room {
             .map_err(RedactError::HttpError)
             .map_err(super::Error::RedactError)?;
         Ok(())
+    }
+
+    async fn is_encrypted(&self) -> bool {
+        self.latest_encryption_state().await.is_ok_and(|s| s.is_encrypted())
+    }
+
+    async fn send_reaction_remove<'a>(
+        &'a self,
+        target_event_id: &'a EventId,
+        key: &'a str,
+    ) -> Result<OwnedEventId, super::Error> {
+        let content = serde_json::json!({
+            "event_id": target_event_id,
+            "key": key,
+        });
+        let result = self
+            .send_raw(super::event_handler::ENCRYPTED_REACTION_REMOVE_TYPE, content)
+            .await
+            .map_err(super::Error::Sdk)?;
+        Ok(result.response.event_id)
     }
 
     fn room_info(&self) -> Subscriber<RoomInfo> {
