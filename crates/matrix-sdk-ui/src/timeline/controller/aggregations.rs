@@ -989,37 +989,61 @@ impl Aggregations {
 
 /// The latest reaction with the given key sent by `sender` among
 /// `aggregations`, i.e. the one shown on the item: the last one applied wins.
-fn reaction_order_key(agg: &Aggregation) -> (bool, MilliSecondsSinceUnixEpoch, &str) {
-    let ts = match &agg.kind {
-        AggregationKind::Reaction { timestamp, .. }
-        | AggregationKind::ReactionRemove { timestamp, .. } => *timestamp,
-        _ => MilliSecondsSinceUnixEpoch(ruma::UInt::MIN),
-    };
-    let id = match &agg.own_id {
-        TimelineEventItemId::EventId(id) => id.as_str(),
-        TimelineEventItemId::TransactionId(txn) => txn.as_str(),
-    };
-    (agg.is_local(), ts, id)
-}
-
-/// Find the winning reaction or removal aggregation for `(key, sender)` using
-/// deterministic ordering `(is_local_echo, timestamp, event_or_txn_id)` so live
-/// sync and back-pagination always converge to the same state.
+/// Find the winning reaction or removal aggregation for `(key, sender)`:
+/// - Remote events (`send_state.is_none()`) are compared by `(timestamp, index)`
+///   so live sync and back-pagination always converge to the same state.
+/// - A local echo (`send_state.is_some()`) wins only if it was pushed after the
+///   latest remote event (matching upstream `iter().rev()` so an incoming
+///   remote echo always supersedes a pending local echo).
 fn winning_reaction_event<'a>(
     aggregations: &'a [Aggregation],
     key: &str,
     sender: &UserId,
 ) -> Option<&'a Aggregation> {
-    aggregations
+    let matches_pair = |agg: &&Aggregation| match &agg.kind {
+        AggregationKind::Reaction { key: k, sender: s, .. }
+        | AggregationKind::ReactionRemove { key: k, sender: s, .. } => k == key && s == sender,
+        _ => false,
+    };
+
+    let best_remote = aggregations
         .iter()
-        .filter(|agg| match &agg.kind {
-            AggregationKind::Reaction { key: k, sender: s, .. }
-            | AggregationKind::ReactionRemove { key: k, sender: s, .. } => {
-                k == key && s == sender
+        .enumerate()
+        .filter(|(_, agg)| agg.send_state.is_none() && matches_pair(agg))
+        .max_by_key(|(idx, agg)| {
+            let ts = match &agg.kind {
+                AggregationKind::Reaction { timestamp, .. }
+                | AggregationKind::ReactionRemove { timestamp, .. } => *timestamp,
+                _ => MilliSecondsSinceUnixEpoch(ruma::UInt::MIN),
+            };
+            (ts, *idx)
+        });
+
+    let last_remote_idx = aggregations
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, agg)| agg.send_state.is_none() && matches_pair(agg))
+        .map(|(idx, _)| idx);
+
+    let latest_local = aggregations
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, agg)| agg.send_state.is_some() && matches_pair(agg));
+
+    match (best_remote, latest_local) {
+        (Some((_, remote)), Some((local_idx, local))) => {
+            if last_remote_idx.is_none_or(|r_idx| local_idx > r_idx) {
+                Some(local)
+            } else {
+                Some(remote)
             }
-            _ => false,
-        })
-        .max_by(|a, b| reaction_order_key(a).cmp(&reaction_order_key(b)))
+        }
+        (Some((_, remote)), None) => Some(remote),
+        (None, Some((_, local))) => Some(local),
+        (None, None) => None,
+    }
 }
 
 fn latest_reaction<'a>(
