@@ -145,8 +145,9 @@ pub(super) trait RoomDataProvider:
         transaction_id: Option<OwnedTransactionId>,
     ) -> impl Future<Output = Result<(), super::Error>> + SendOutsideWasm + 'a;
 
-    /// Whether this room currently encrypts outgoing events.
-    fn is_encrypted(&self) -> impl Future<Output = bool> + SendOutsideWasm + '_;
+    /// Whether this room currently encrypts outgoing events. An error (state
+    /// unknown) is returned as such, never guessed as "unencrypted".
+    fn is_encrypted(&self) -> impl Future<Output = Result<bool, super::Error>> + SendOutsideWasm + '_;
 
     /// Send an encrypted reaction-removal event instead of a plaintext
     /// redaction (Beam: avoids ghost "message deleted" bubbles for redacted
@@ -274,8 +275,8 @@ impl RoomDataProvider for Room {
         Ok(())
     }
 
-    async fn is_encrypted(&self) -> bool {
-        self.latest_encryption_state().await.is_ok_and(|s| s.is_encrypted())
+    async fn is_encrypted(&self) -> Result<bool, super::Error> {
+        Ok(self.latest_encryption_state().await.map_err(super::Error::Sdk)?.is_encrypted())
     }
 
     async fn send_reaction_remove<'a>(

@@ -655,10 +655,20 @@ impl<P: RoomDataProvider> TimelineController<P> {
             return Ok(false);
         }
 
-        let TimelineEventItemId::EventId(event_id) = previous.own_id else {
+        // Beam: in an encrypted room the reaction is taken back with an
+        // encrypted removal naming the reacted-to event and the key, so the
+        // reaction's own event id isn't needed (a sent reaction whose remote
+        // echo hasn't come back yet still has a transaction id). An unknown
+        // encryption state is an error, never guessed as "unencrypted".
+        let encrypted = self.room_data_provider.is_encrypted().await?;
+        let redacted_event_id = match &previous.own_id {
+            TimelineEventItemId::EventId(event_id) => Some(event_id.clone()),
+            TimelineEventItemId::TransactionId(_) => None,
+        };
+        if !encrypted && redacted_event_id.is_none() {
             warn!("sent reaction without an event id");
             return Ok(false);
-        };
+        }
 
         // Assume the redaction will work; we'll re-add the reaction if it
         // didn't.
@@ -685,15 +695,19 @@ impl<P: RoomDataProvider> TimelineController<P> {
         // Release the lock before running the request.
         drop(state);
 
-        let remove_result = if self.room_data_provider.is_encrypted().await {
-            trace!("sending encrypted reaction removal for a previous reaction");
-            self.room_data_provider
-                .send_reaction_remove(&annotated_event_id, key)
-                .await
-                .map(Some)
-        } else {
-            trace!("sending redact for a previous reaction");
-            self.room_data_provider.redact(&event_id, None, None).await.map(|()| None)
+        let remove_result = match (encrypted, &redacted_event_id) {
+            (true, _) => {
+                trace!("sending encrypted reaction removal for a previous reaction");
+                self.room_data_provider
+                    .send_reaction_remove(&annotated_event_id, key)
+                    .await
+                    .map(Some)
+            }
+            (false, Some(event_id)) => {
+                trace!("sending redact for a previous reaction");
+                self.room_data_provider.redact(event_id, None, None).await.map(|()| None)
+            }
+            (false, None) => unreachable!("checked above"),
         };
 
         match remove_result {

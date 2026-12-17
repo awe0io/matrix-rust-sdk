@@ -651,3 +651,59 @@ async fn test_encrypted_reaction_remove_and_back_pagination_order() {
     assert_eq!(event_items.len(), 1);
     assert_pending!(stream);
 }
+
+/// Beam: a reaction and its removal with the same server timestamp resolve by
+/// event id, so live sync and back-pagination (opposite insertion orders) agree.
+#[async_test]
+async fn test_encrypted_reaction_same_timestamp_tie_is_order_independent() {
+    use super::{TestRoomDataProvider, TestTimelineBuilder};
+    use matrix_sdk::deserialized_responses::TimelineEvent;
+    use ruma::serde::Raw;
+    use serde_json::json;
+
+    let msg_id = owned_event_id!("$msg1");
+    let removal = |event_id: &str| {
+        TimelineEvent::from_plaintext(
+            Raw::from_json_string(
+                json!({
+                    "type": "io.awe0.beam.reaction.remove",
+                    "event_id": event_id,
+                    "sender": User::Bob.to_string(),
+                    "origin_server_ts": 3000u64,
+                    "content": { "event_id": msg_id.as_str(), "key": "🎉" }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+    };
+
+    // "$z_react" sorts after "$a_remove": the reaction wins in both orders.
+    for reaction_first in [true, false] {
+        let provider = TestRoomDataProvider::default().with_encrypted(true);
+        let timeline = TestTimelineBuilder::new()
+            .provider(provider)
+            .room_encrypted(true)
+            .build()
+            .await;
+        let f = &timeline.factory;
+        timeline.handle_live_event(f.text_msg("hello").sender(User::Alice).event_id(&msg_id)).await;
+
+        let reaction =
+            f.reaction(&msg_id, "🎉").sender(User::Bob).event_id(event_id!("$z_react")).server_ts(3000);
+        if reaction_first {
+            timeline.handle_live_event(reaction).await;
+            timeline.handle_live_event(removal("$a_remove")).await;
+        } else {
+            timeline.handle_live_event(removal("$a_remove")).await;
+            timeline.handle_live_event(reaction).await;
+        }
+
+        let items = timeline.controller.items().await;
+        let item = items.iter().find_map(|i| i.as_event().cloned()).unwrap();
+        assert!(
+            item.reactions().get("🎉").is_some_and(|by| by.contains_key(&User::Bob)),
+            "reaction_first = {reaction_first}: the tie must resolve to the reaction"
+        );
+    }
+}

@@ -438,8 +438,8 @@ impl RoomDataProvider for TestRoomDataProvider {
         Ok(())
     }
 
-    async fn is_encrypted(&self) -> bool {
-        self.is_encrypted
+    async fn is_encrypted(&self) -> Result<bool, super::Error> {
+        Ok(self.is_encrypted)
     }
 
     async fn send_reaction_remove<'a>(

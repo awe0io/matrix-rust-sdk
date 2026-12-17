@@ -139,7 +139,7 @@ pub(super) struct TimelineEventContext {
 /// Beam custom encrypted event type used to remove a reaction without
 /// redacting an `m.room.encrypted` event (which would leave a ghost "message
 /// deleted" bubble when re-synced).
-pub(crate) const ENCRYPTED_REACTION_REMOVE_TYPE: &str = "io.awe0.beam.reaction.remove";
+pub(crate) const ENCRYPTED_REACTION_REMOVE_TYPE: &str = matrix_sdk::send_queue::BEAM_REACTION_REMOVE_TYPE;
 
 /// Which kind of aggregation (i.e. modification of a related event) are we
 /// going to handle?

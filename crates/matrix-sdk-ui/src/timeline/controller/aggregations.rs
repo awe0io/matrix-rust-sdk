@@ -990,8 +990,9 @@ impl Aggregations {
 /// The latest reaction with the given key sent by `sender` among
 /// `aggregations`, i.e. the one shown on the item: the last one applied wins.
 /// Find the winning reaction or removal aggregation for `(key, sender)`:
-/// - Remote events (`send_state.is_none()`) are compared by `(timestamp, index)`
-///   so live sync and back-pagination always converge to the same state.
+/// - Remote events (`send_state.is_none()`) are compared by `(timestamp, event
+///   id)`: both come from the event itself, so live sync and back-pagination
+///   (which insert in opposite orders) always converge to the same state.
 /// - A local echo (`send_state.is_some()`) wins only if it was pushed after the
 ///   latest remote event (matching upstream `iter().rev()` so an incoming
 ///   remote echo always supersedes a pending local echo).
@@ -1010,13 +1011,17 @@ fn winning_reaction_event<'a>(
         .iter()
         .enumerate()
         .filter(|(_, agg)| agg.send_state.is_none() && matches_pair(agg))
-        .max_by_key(|(idx, agg)| {
+        .max_by_key(|(_, agg)| {
             let ts = match &agg.kind {
                 AggregationKind::Reaction { timestamp, .. }
                 | AggregationKind::ReactionRemove { timestamp, .. } => *timestamp,
                 _ => MilliSecondsSinceUnixEpoch(ruma::UInt::MIN),
             };
-            (ts, *idx)
+            let id = match &agg.own_id {
+                TimelineEventItemId::EventId(event_id) => event_id.as_str(),
+                TimelineEventItemId::TransactionId(txn_id) => txn_id.as_str(),
+            };
+            (ts, id)
         });
 
     let last_remote_idx = aggregations

@@ -198,6 +198,11 @@ use crate::{
 mod progress;
 mod upload;
 
+/// Beam: custom encrypted event type that takes back one of our reactions
+/// (`{"event_id": <reacted-to event>, "key": <reaction key>}`), used instead
+/// of redacting the encrypted reaction event.
+pub const BEAM_REACTION_REMOVE_TYPE: &str = "io.awe0.beam.reaction.remove";
+
 pub use progress::AbstractProgress;
 
 /// How long to wait before retrying, when loading the next request to send
@@ -1824,6 +1829,35 @@ impl QueueStorage {
         if guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
             == Some(transaction_id)
         {
+            // Beam: a reaction being sent in an encrypted room is taken back
+            // with an encrypted removal queued right after it, not with a
+            // redaction: a redacted `m.room.encrypted` event can't be told
+            // apart from a deleted message and shows up as one.
+            if let Some((target, key)) =
+                self.being_sent_encrypted_reaction(&guard, transaction_id).await?
+            {
+                let content = serde_json::json!({ "event_id": target, "key": key });
+                let serializable = SerializableEventContent::from_raw(
+                    Raw::from_json(
+                        serde_json::value::to_raw_value(&content)
+                            .map_err(RoomSendQueueStorageError::JsonSerialization)?,
+                    ),
+                    BEAM_REACTION_REMOVE_TYPE.to_owned(),
+                );
+                guard
+                    .client()?
+                    .state_store()
+                    .save_send_queue_request(
+                        &self.room_id,
+                        TransactionId::new(),
+                        MilliSecondsSinceUnixEpoch::now(),
+                        serializable.into(),
+                        Self::HIGH_PRIORITY,
+                    )
+                    .await?;
+                return Ok(true);
+            }
+
             // Save the intent to redact the event.
             guard
                 .client()?
@@ -1849,6 +1883,51 @@ impl QueueStorage {
         self.thumbnail_file_sizes.lock().remove(transaction_id);
 
         Ok(removed)
+    }
+
+    /// Beam: if the request being sent is an `m.reaction` in a room that is
+    /// (or may be) encrypted, return the reacted-to event and the key.
+    async fn being_sent_encrypted_reaction(
+        &self,
+        guard: &StoreLockGuard,
+        transaction_id: &TransactionId,
+    ) -> Result<Option<(OwnedEventId, String)>, RoomSendQueueStorageError> {
+        #[derive(serde::Deserialize)]
+        struct Annotation {
+            event_id: OwnedEventId,
+            key: String,
+        }
+
+        let client = guard.client()?;
+        let Some(request) = client
+            .state_store()
+            .load_send_queue_requests(&self.room_id)
+            .await?
+            .into_iter()
+            .find(|request| request.transaction_id == transaction_id)
+        else {
+            return Ok(None);
+        };
+        let Some((raw, event_type)) = request.as_event().map(|content| content.raw()) else {
+            return Ok(None);
+        };
+        if event_type != "m.reaction" {
+            return Ok(None);
+        }
+        let Ok(Some(annotation)) = raw.get_field::<Annotation>("m.relates_to") else {
+            return Ok(None);
+        };
+        // Only a room known to be unencrypted keeps the upstream redaction.
+        let unencrypted = match client.get_room(&self.room_id) {
+            Some(room) => {
+                room.latest_encryption_state().await.is_ok_and(|state| !state.is_encrypted())
+            }
+            None => false,
+        };
+        if unencrypted {
+            return Ok(None);
+        }
+        Ok(Some((annotation.event_id, annotation.key)))
     }
 
     /// Replace an event that has been sent with [`Self::push`] with the given
