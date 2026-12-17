@@ -562,6 +562,7 @@ async fn test_toggle_reaction_again_after_removing_a_sent_one() {
 
 #[async_test]
 async fn test_encrypted_reaction_remove_and_back_pagination_order() {
+    use super::{TestRoomDataProvider, TestTimelineBuilder};
     use matrix_sdk::deserialized_responses::TimelineEvent;
     use ruma::{MilliSecondsSinceUnixEpoch, serde::Raw, uint};
     use serde_json::json;
