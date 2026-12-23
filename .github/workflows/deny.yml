@@ -1,11 +1,18 @@
 name: Lint dependencies (for licences, allowed sources, banned dependencies, vulnerabilities)
 on:
+  # Beam fork: no daily schedule. This branch is pinned to an SDK release, so a new advisory would
+  # fail every day until the next bump. Check when dependencies change, or run it by hand.
   pull_request:
     paths:
       - '**/Cargo.toml'
+      - 'Cargo.lock'
+  push:
+    branches: ["beam-*"]
+    paths:
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - '.deny.toml'
   workflow_dispatch:
-  schedule:
-    - cron: '0 0 * * *'
 
 permissions: {}
 
