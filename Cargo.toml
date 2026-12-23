@@ -100,7 +100,7 @@ sentry-tracing = { version = "0.49.6", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["std", "rc", "derive"] }
 serde_bytes = { version = "0.11.19", default-features = false, features = ["std"] }
 serde_html_form = { version = "0.4.1", default-features = false }
-serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 sha2 = "0.11.1"
 similar-asserts = { version = "2.0.0", default-features = false }
 strass = "0.2.2"
